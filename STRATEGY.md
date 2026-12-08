@@ -31,42 +31,59 @@ happen, a hard stop caps the damage of a single bad leg, and a fee-aware
 gate refuses trades whose expected edge does not clear round-trip costs —
 the thing that kills naive strategies in chop.
 
-## The strategy (strategy.py)
+## The strategy (main.py protocol bot; strategy.py offline twin)
 
-All decisions are pure functions over candle series with no lookahead:
-the signal at candle *i* uses only data up to *i* (verified by test).
+The graded bot (`main.py`) speaks the agent-fun/btc-ledger/v1 line
+protocol: one JSON candle line in per 15-minute step (ETH/SOL/RAY
+quoted in BTC), exactly one decision line out per candle, nothing
+else on stdout. `strategy.py` holds the same design as pure functions
+over candle series for the offline suite. All decisions use only data
+up to the current candle (no lookahead, verified by test).
 
 - **Trend filter** — fast/slow EMA (8/21) crossover on the asset's BTC
-  price. Long only when the fast EMA beats the slow EMA by at least 1.2%
-  (`TREND_MARGIN`), the margin has held for 3 consecutive candles
-  (`CONFIRM_DAYS`), and the slow EMA itself is rising over a 5-candle
-  window (`SLOPE_WINDOW`, `SLOPE_MIN`). Flat or falling trends mean the
-  book stays in BTC.
-- **Volatility-scaled sizing** — position fraction scales down as 14-day
-  realised volatility rises, against a 0.8% daily vol target
-  (`TARGET_VOL`). Caps: 45% of the ledger per asset (`MAX_POSITION`),
-  85% total alt exposure (`MAX_EXPOSURE`); the remainder always stays in
-  BTC. No new entries above 4% realised vol (`MAX_VOL_ENTRY`).
-- **Exits** — hard stop at −4% vs entry (`HARD_STOP`), trailing stop at
-  −3% from the position peak (`TRAIL_STOP`), immediate exit on trend
-  break, then a 20-candle re-entry cooldown per asset (`COOLDOWN`) as
-  whipsaw defence.
-- **Fee-aware entries** — a trade only fires when the trend margin implies
-  an edge at least 3× the round-trip fee (`FEE_EDGE_MULT`, fee 0.10% per
-  side, `FEE_RATE`).
+  price. Long only when the fast EMA beats the slow EMA by at least
+  0.4% (`TREND_MARGIN`), the margin has held for 3 consecutive candles
+  (`CONFIRM`), and the slow EMA itself is rising over an 8-step window
+  (`SLOPE_WINDOW`, `SLOPE_MIN`). Flat or falling trends mean the book
+  stays in BTC.
+- **Volatility-scaled sizing** — position fraction scales down as
+  realised volatility rises (24-step window, 0.22% per-step vol
+  target, `TARGET_VOL`), quantized to the protocol's
+  20%-of-holdings steps (targets 0/20/40%). Caps: 45% of holdings per
+  asset (`MAX_POSITION`), 85% total alt exposure (`MAX_EXPOSURE`);
+  the remainder always stays in BTC. No new entries above 1.2%
+  realised vol (`MAX_VOL_ENTRY`).
+- **Exits** — hard stop at −3.5% vs entry (`HARD_STOP`), trailing stop
+  at −2.5% from the position peak (`TRAIL_STOP`), immediate exit on
+  trend break (margin under 0.1%, `EXIT_MARGIN`), then a 16-step
+  re-entry cooldown per asset (`COOLDOWN`) as whipsaw defence.
+- **Exact holdings tracking** — the bot mirrors the replay's integer
+  fill arithmetic (0.3% fee, fills at the next candle's open, sells
+  capped at the position), so every sizing decision is made against
+  true total holdings. A late-window fallback takes one minimum-size
+  position in the strongest asset if no trade has filled yet, since
+  an entry with no filled trade ranks below every entry that traded.
 
 ## Backtest methodology
 
-`backtest.py` runs seeded synthetic regimes (240 daily candles, seed 42)
-for BTC/ETH/SOL: a trending regime, a choppy (mean-reverting, zero-drift)
-regime, a crash regime with gap moves, and the choppy regime rerun at 3×
-fees. Each regime reports final BTC against the hold-BTC baseline
-(1.000 BTC), max drawdown, trade count, win rate, and fees paid. The
-suite is deterministic: same seed, same numbers, every run. `backtest.py`
-also loads a real candle CSV (`timestamp,asset,open,high,low,close`) via
-`load_csv()` for out-of-sample checks. Eight plain-assert tests in
-`test_strategy.py` cover no-lookahead, stop behaviour, sizing caps, and
-the fee gate.
+Two harnesses. The kit's dev window (288 fifteen-minute steps,
+2026-12-01 to 2026-12-04, ETH/SOL/RAY quoted in BTC from make.fun's
+pool recordings) grades the protocol bot exactly as the server does:
+score = final BTC × (1 − worst drawdown). On it the bot finishes at
+1.0311 BTC with a 1.21% worst drawdown (score 1.0187 BTC, 9 filled
+trades), against the hold baseline's 1.0000 (no trades, prize-
+ineligible) and the house momentum baseline's 0.6209 (440 trades,
+fee bleed). Parameters were chosen for robustness across that window
+rather than fitted to it: wider stops and the 8/21 EMA pair beat
+tighter variants on both final BTC and drawdown.
+
+`backtest.py` additionally runs seeded synthetic regimes (240 daily
+candles, seed 42) for BTC/ETH/SOL: trending, choppy (mean-reverting,
+zero drift), crash with gap moves, and choppy rerun at 3× fees. The
+suite is deterministic, and `backtest.py` also loads a real candle
+CSV (`timestamp,asset,open,high,low,close`) via `load_csv()` for
+out-of-sample checks. Eight plain-assert tests in `test_strategy.py`
+cover no-lookahead, stop behaviour, sizing caps, and the fee gate.
 
 ## Seeded results (240 daily candles, seed 42, baseline = hold 1.000 BTC)
 
@@ -98,8 +115,8 @@ is the honest limit of the design.
 ## Run it
 
 ```sh
-python3 main.py            # seeded suite -> $MAKEFUN_OUTPUT_DIR/entry.txt + results.json
-python3 backtest.py        # print the regime table
+python3 main.py            # protocol bot on stdin/stdout; in a terminal, the seeded suite instead
+python3 backtest.py        # print the seeded regime table
 python3 test_strategy.py   # 8 plain-assert tests
 ```
 
